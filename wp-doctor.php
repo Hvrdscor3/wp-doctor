@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       WP Doctor – Diagnóstico de Elementor
  * Description:       Revisa tu sitio y te dice qué puede estar causando fallas o lentitud (sobre todo en Elementor) y cómo corregirlo. Solo lectura: no cambia nada de tu sitio. Ve a Herramientas → WP Doctor.
- * Version:           1.2.2
+ * Version:           1.2.3
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            WP Doctor
@@ -171,6 +171,14 @@ final class WPD_Doctor {
 	/* Utilidades                                                          */
 	/* ------------------------------------------------------------------ */
 
+	private static function version() {
+		if ( ! function_exists( 'get_file_data' ) ) {
+			return '';
+		}
+		$d = get_file_data( __FILE__, array( 'v' => 'Version' ) );
+		return (string) $d['v'];
+	}
+
 	private static function add( $section, $sev, $title, $detail = '', $fix = '' ) {
 		self::$sections[ $section ][] = compact( 'sev', 'title', 'detail', 'fix' );
 	}
@@ -250,6 +258,27 @@ final class WPD_Doctor {
 			self::add( $s, 'media', 'post_max_size es menor que upload_max_filesize', 'upload: ' . self::hr( $up ) . ' / post: ' . self::hr( $post ), 'post_max_size debe ser igual o mayor que upload_max_filesize.' );
 		} else {
 			self::add( $s, 'ok', 'Subida máxima: ' . self::hr( wp_max_upload_size() ) );
+		}
+
+		// Espacio en disco del servidor (si el hosting permite consultarlo).
+		$dir   = wp_get_upload_dir()['basedir'];
+		$free  = function_exists( 'disk_free_space' ) ? @disk_free_space( $dir ) : false;
+		$total = function_exists( 'disk_total_space' ) ? @disk_total_space( $dir ) : false;
+		if ( $free && $total ) {
+			$pct  = $free / $total * 100;
+			$text = 'Disco: ' . self::hr( (int) $free ) . ' libres de ' . self::hr( (int) $total ) . ' (' . round( $pct, 1 ) . ' %)';
+			if ( $free < 1024 * MB_IN_BYTES || $pct < 5 ) {
+				self::add( $s, 'alta', $text, 'Con el disco casi lleno fallan las subidas, el guardado de Elementor y la base de datos, muchas veces con error 500 y sin dejar registro en WordPress.', 'Libera espacio: borra respaldos viejos guardados en el servidor, videos pesados que no se usen y revisiones. En RunCloud revisa también los registros (logs) y respaldos del servidor.' );
+			} elseif ( $pct < 15 ) {
+				self::add( $s, 'media', $text, '', 'Libera espacio pronto: respaldos viejos, videos pesados y revisiones.' );
+			} else {
+				self::add( $s, 'ok', $text );
+			}
+		}
+		foreach ( array( 'Carpeta de subidas' => $dir, 'Carpeta temporal' => get_temp_dir() ) as $label => $path ) {
+			if ( ! @is_writable( $path ) ) {
+				self::add( $s, 'alta', "$label sin permiso de escritura", $path, 'Corrige los permisos (755 en carpetas, propietario el usuario de la aplicación) desde RunCloud o por SFTP.' );
+			}
 		}
 
 		// Funciones desactivadas en php.ini (disable_functions). En PHP 8, llamar a una provoca un error fatal (500).
@@ -937,7 +966,7 @@ JS;
 			.catch(function(e){clearTimeout(tm);rest.innerHTML=item('alta','Grave','No se pudo conectar con la API REST',String(e&&e.message||e),'Revisa el firewall del hosting, Cloudflare o plugins de seguridad que bloqueen /wp-json/.');});
 
 			document.getElementById('wpd-copy').onclick=function(){
-				var t='WP Doctor — '+location.host+' — '+new Date().toLocaleString()+'\n\n'+document.getElementById('wpd-report').innerText,b=document.getElementById('wpd-copy');
+				var t='WP Doctor <?php echo esc_js( self::version() ); ?> — '+location.host+' — '+new Date().toLocaleString()+'\n\n'+document.getElementById('wpd-report').innerText,b=document.getElementById('wpd-copy');
 				var done=function(){b.textContent='¡Copiado!';setTimeout(function(){b.textContent='Copiar reporte';},1500);};
 				var fallback=function(){var ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');done();}catch(e){}document.body.removeChild(ta);};
 				if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(done,fallback);}else{fallback();}
