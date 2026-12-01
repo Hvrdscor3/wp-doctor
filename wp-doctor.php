@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       WP Doctor – Diagnóstico de Elementor
  * Description:       Revisa tu sitio y te dice qué puede estar causando fallas o lentitud (sobre todo en Elementor) y cómo corregirlo. Solo lectura: no cambia nada de tu sitio. Ve a Herramientas → WP Doctor.
- * Version:           1.2.0
+ * Version:           1.2.1
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            WP Doctor
@@ -31,6 +31,50 @@ final class WPD_Doctor {
 		// Actualizaciones desde GitHub (mecanismo oficial de WordPress vía "Update URI").
 		add_filter( 'update_plugins_github.com', array( __CLASS__, 'gh_update' ), 10, 3 );
 		add_filter( 'plugins_api', array( __CLASS__, 'gh_info' ), 10, 3 );
+		// Modo rastreo opcional: define('WPD_TRACE', true); en wp-config.php.
+		if ( defined( 'WPD_TRACE' ) && WPD_TRACE ) {
+			self::trace_start();
+		}
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Modo rastreo: qué consulta agota la memoria                         */
+	/* ------------------------------------------------------------------ */
+
+	/** @var string */
+	private static $trace_last = '';
+	/** @var string|null Memoria de reserva para poder escribir el registro tras el error. */
+	private static $trace_reserve = null;
+
+	private static function trace_start() {
+		self::$trace_reserve = str_repeat( ' ', 2 * 1024 * 1024 );
+		add_filter( 'query', array( __CLASS__, 'trace_query' ), PHP_INT_MAX );
+		register_shutdown_function( array( __CLASS__, 'trace_shutdown' ) );
+	}
+
+	/** Recuerda la última consulta y qué plugins/temas la pidieron. No modifica la consulta. */
+	public static function trace_query( $q ) {
+		$who = array();
+		foreach ( debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS ) as $f ) {
+			if ( isset( $f['file'] ) && preg_match( '#[/\\\\](plugins|mu-plugins|themes)[/\\\\]([^/\\\\]+)#', $f['file'], $m ) && self::SLUG !== $m[2] ) {
+				$who[ $m[1] . '/' . $m[2] ] = true;
+			}
+		}
+		$sql              = preg_replace( '/\s+/', ' ', substr( (string) $q, 0, 400 ) );
+		self::$trace_last = $sql . ' | pedida por: ' . ( $who ? implode( ', ', array_keys( $who ) ) : 'núcleo de WordPress' );
+		return $q;
+	}
+
+	public static function trace_shutdown() {
+		self::$trace_reserve = null; // libera la reserva
+		$e = error_get_last();
+		if ( ! $e || E_ERROR !== $e['type'] || false === strpos( $e['message'], 'Allowed memory size' ) ) {
+			return;
+		}
+		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? preg_replace( '/[^A-Z]/', '', (string) $_SERVER['REQUEST_METHOD'] ) : '';
+		$uri    = isset( $_SERVER['REQUEST_URI'] ) ? preg_replace( '/[^\w\-\/.?=&%]/', '', strtok( (string) $_SERVER['REQUEST_URI'], '?' ) ) : '';
+		$action = isset( $_REQUEST['action'] ) ? preg_replace( '/[^\w\-]/', '', (string) $_REQUEST['action'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+		error_log( 'WPD_TRACE memoria agotada | ' . $method . ' ' . $uri . ( $action ? ' (action=' . $action . ')' : '' ) . ' | última consulta: ' . self::$trace_last ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -510,7 +554,12 @@ final class WPD_Doctor {
 		fclose( $fh );
 
 		$groups = array();
+		$traces = array();
 		foreach ( preg_split( '/\r?\n/', $chunk ) as $line ) {
+			if ( false !== strpos( $line, 'WPD_TRACE' ) ) {
+				$traces[] = preg_replace( '#/\S*?/wp-content/#', 'wp-content/', $line );
+				continue;
+			}
 			if ( ! preg_match( '/PHP (Fatal error|Parse error|Warning|Deprecated|Notice)[:\s]+(.*)/', $line, $m ) ) {
 				continue;
 			}
@@ -532,6 +581,14 @@ final class WPD_Doctor {
 			}
 		}
 
+		$tracing = defined( 'WPD_TRACE' ) && WPD_TRACE;
+		if ( $traces ) {
+			$traces = array_slice( array_reverse( $traces ), 0, 4 );
+			self::add( $s, 'alta', 'Rastreo: consulta que agotó la memoria', '• ' . implode( "\n\n• ", $traces ), 'Lo que dice "pedida por:" es el plugin o tema que provoca el error 500. Desactívalo o actualízalo y vuelve a probar.' );
+		}
+		if ( $tracing ) {
+			self::add( $s, 'info', 'Modo rastreo activo (WPD_TRACE)', $traces ? '' : 'Todavía no se ha registrado ningún error de memoria. Repite la acción que da error 500 y vuelve a abrir esta página.', "Cuando termines, quita define('WPD_TRACE', true); de wp-config.php." );
+		}
 		if ( ! $groups ) {
 			self::add( $s, 'ok', 'Sin errores graves recientes en ' . basename( $file ) );
 			return;
