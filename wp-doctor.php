@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       WP Doctor – Diagnóstico de Elementor
  * Description:       Revisa tu sitio y te dice qué puede estar causando fallas o lentitud (sobre todo en Elementor) y cómo corregirlo. Solo lectura: no cambia nada de tu sitio. Ve a Herramientas → WP Doctor.
- * Version:           1.2.3
+ * Version:           1.2.4
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            WP Doctor
@@ -596,10 +596,26 @@ final class WPD_Doctor {
 
 		$groups = array();
 		$traces = array();
+		$dberr  = array();
+		$tail   = array();
 		foreach ( preg_split( '/\r?\n/', $chunk ) as $line ) {
 			if ( false !== strpos( $line, 'WPD_TRACE' ) ) {
 				$traces[] = preg_replace( '#/\S*?/wp-content/#', 'wp-content/', $line );
 				continue;
+			}
+			if ( preg_match( '/WordPress database error (.*?) for query (.*?) made by (.*)$/', $line, $db ) ) {
+				$when  = preg_match( '/^\[([^\]]+)\]/', $line, $d ) ? $d[1] : '';
+				$chain = array_slice( array_map( 'trim', explode( ',', $db[3] ) ), -3 );
+				$key   = $db[1];
+				if ( ! isset( $dberr[ $key ] ) ) {
+					$dberr[ $key ] = array( 'n' => 0, 'q' => mb_substr( preg_replace( '/\s+/', ' ', $db[2] ), 0, 160 ), 'by' => implode( ' → ', $chain ), 'last' => '' );
+				}
+				$dberr[ $key ]['n']++;
+				$dberr[ $key ]['last'] = $when;
+				continue;
+			}
+			if ( '' !== trim( $line ) && false === strpos( $line, 'PHP Deprecated' ) && false === strpos( $line, 'PHP Notice' ) ) {
+				$tail[] = mb_substr( preg_replace( '#/\S*?/wp-content/#', 'wp-content/', $line ), 0, 300 );
 			}
 			if ( ! preg_match( '/PHP (Fatal error|Parse error|Warning|Deprecated|Notice)[:\s]+(.*)/', $line, $m ) ) {
 				continue;
@@ -622,6 +638,17 @@ final class WPD_Doctor {
 			}
 		}
 
+		if ( $dberr ) {
+			$list = array();
+			foreach ( array_slice( $dberr, -6, null, true ) as $msg => $e ) {
+				$list[] = '• ' . mb_substr( $msg, 0, 200 ) . " (×{$e['n']}, último: {$e['last']})\n   consulta: {$e['q']}\n   desde: {$e['by']}";
+			}
+			self::add( $s, 'alta', count( $dberr ) . ' errores de base de datos en ' . basename( $file ), implode( "\n", $list ), 'Un error de base de datos al guardar o subir devuelve error 500. Copia este bloque: el mensaje dice la causa (tabla dañada, permisos, límite de MySQL, etc.).' );
+		}
+		if ( $tail ) {
+			self::add( $s, 'info', 'Últimas líneas del registro', implode( "\n", array_slice( $tail, -8 ) ) );
+		}
+
 		$tracing = defined( 'WPD_TRACE' ) && WPD_TRACE;
 		if ( $traces ) {
 			$traces = array_slice( array_reverse( $traces ), 0, 4 );
@@ -631,7 +658,9 @@ final class WPD_Doctor {
 			self::add( $s, 'info', 'Modo rastreo activo (WPD_TRACE)', $traces ? '' : 'Todavía no se ha registrado ningún error de memoria. Repite la acción que da error 500 y vuelve a abrir esta página.', "Cuando termines, quita define('WPD_TRACE', true); de wp-config.php." );
 		}
 		if ( ! $groups ) {
-			self::add( $s, 'ok', 'Sin errores graves recientes en ' . basename( $file ) );
+			if ( ! $dberr && ! $traces ) {
+				self::add( $s, 'ok', 'Sin errores PHP graves recientes en ' . basename( $file ), 'Si aun así hay error 500, la causa está fuera de WordPress: revisa el registro de errores del servidor (en RunCloud: Web Application → Logs).' );
+			}
 			return;
 		}
 		// Primero los fatales (son los que causan el error 500), luego por número de repeticiones.
