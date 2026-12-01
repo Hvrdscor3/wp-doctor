@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       WP Doctor – Diagnóstico de Elementor
  * Description:       Revisa tu sitio y te dice qué puede estar causando fallas o lentitud (sobre todo en Elementor) y cómo corregirlo. Solo lectura: no cambia nada de tu sitio. Ve a Herramientas → WP Doctor.
- * Version:           1.2.1
+ * Version:           1.2.2
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            WP Doctor
@@ -250,6 +250,18 @@ final class WPD_Doctor {
 			self::add( $s, 'media', 'post_max_size es menor que upload_max_filesize', 'upload: ' . self::hr( $up ) . ' / post: ' . self::hr( $post ), 'post_max_size debe ser igual o mayor que upload_max_filesize.' );
 		} else {
 			self::add( $s, 'ok', 'Subida máxima: ' . self::hr( wp_max_upload_size() ) );
+		}
+
+		// Funciones desactivadas en php.ini (disable_functions). En PHP 8, llamar a una provoca un error fatal (500).
+		$disabled = array_filter( array_map( 'trim', explode( ',', (string) ini_get( 'disable_functions' ) ) ) );
+		if ( $disabled ) {
+			$needed = array( 'set_time_limit', 'ignore_user_abort', 'ini_set', 'curl_exec', 'curl_multi_exec', 'fsockopen', 'parse_ini_file', 'gzinflate' );
+			$bad    = array_values( array_intersect( $needed, $disabled ) );
+			if ( $bad ) {
+				self::add( $s, 'alta', 'Funciones PHP desactivadas que usan WordPress y los plugins: ' . implode( ', ', $bad ), 'Cuando un plugin llama a una función desactivada, PHP se detiene con "Call to undefined function" y la página o la subida da error 500.' . "\nLista completa desactivada: " . implode( ', ', $disabled ), 'En RunCloud: Web Application → Settings (o PHP Settings) → "disable_functions": quita ' . implode( ', ', $bad ) . ' y guarda. Si no tienes acceso, pídelo a quien administra el servidor.' );
+			} else {
+				self::add( $s, 'info', count( $disabled ) . ' funciones PHP desactivadas', implode( ', ', $disabled ), 'Ninguna de las que suelen necesitar WordPress y los plugins comunes.' );
+			}
 		}
 
 		if ( ! extension_loaded( 'gd' ) && ! extension_loaded( 'imagick' ) ) {
