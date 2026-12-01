@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       WP Doctor – Diagnóstico de Elementor
  * Description:       Revisa tu sitio y te dice qué puede estar causando fallas o lentitud (sobre todo en Elementor) y cómo corregirlo. Solo lectura: no cambia nada de tu sitio. Ve a Herramientas → WP Doctor.
- * Version:           1.2.4
+ * Version:           1.2.5
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            WP Doctor
@@ -81,6 +81,9 @@ final class WPD_Doctor {
 	/* Actualizaciones desde GitHub                                        */
 	/* ------------------------------------------------------------------ */
 
+	/** @var string Último error al consultar GitHub. */
+	private static $gh_error = '';
+
 	/** Último release público de GitHub con un archivo wp-doctor.zip, o false. */
 	private static function gh_release() {
 		static $rel = null;
@@ -95,7 +98,12 @@ final class WPD_Doctor {
 				'headers' => array( 'Accept' => 'application/vnd.github+json', 'User-Agent' => 'WP-Doctor-Updater' ),
 			)
 		);
-		if ( is_wp_error( $r ) || 200 !== (int) wp_remote_retrieve_response_code( $r ) ) {
+		if ( is_wp_error( $r ) ) {
+			self::$gh_error = $r->get_error_message();
+			return $rel;
+		}
+		if ( 200 !== (int) wp_remote_retrieve_response_code( $r ) ) {
+			self::$gh_error = 'GitHub respondió ' . wp_remote_retrieve_response_code( $r );
 			return $rel;
 		}
 		$j = json_decode( wp_remote_retrieve_body( $r ), true );
@@ -361,6 +369,95 @@ final class WPD_Doctor {
 			if ( $overdue > 10 ) {
 				self::add( $s, 'media', "$overdue tareas programadas atrasadas", 'Las tareas internas (copias, limpieza, publicaciones programadas) no se están ejecutando.', 'Pide a tu hosting activar un cron real que llame a wp-cron.php cada 5–15 minutos.' );
 			}
+		}
+	}
+
+	/** Plugin o tema dueño de un callback (por la ruta de su archivo), o '' si es del núcleo. */
+	private static function callback_owner( $cb ) {
+		try {
+			if ( is_string( $cb ) && false !== strpos( $cb, '::' ) ) {
+				$cb = explode( '::', $cb, 2 );
+			}
+			if ( is_array( $cb ) && 2 === count( $cb ) ) {
+				$ref = new \ReflectionMethod( is_object( $cb[0] ) ? get_class( $cb[0] ) : $cb[0], $cb[1] );
+			} elseif ( $cb instanceof \Closure || is_string( $cb ) ) {
+				$ref = new \ReflectionFunction( $cb );
+			} elseif ( is_object( $cb ) && method_exists( $cb, '__invoke' ) ) {
+				$ref = new \ReflectionMethod( $cb, '__invoke' );
+			} else {
+				return '';
+			}
+			$file = (string) $ref->getFileName();
+		} catch ( \Throwable $e ) {
+			return '';
+		}
+		if ( preg_match( '#[/\\\\](plugins|mu-plugins|themes)[/\\\\]([^/\\\\]+)#', $file, $m ) ) {
+			return $m[1] . '/' . $m[2];
+		}
+		return '';
+	}
+
+	private static function check_updates() {
+		$s = 'Actualizaciones';
+
+		foreach ( array( 'DISALLOW_FILE_MODS' => 'impide instalar y actualizar plugins desde el escritorio', 'WP_HTTP_BLOCK_EXTERNAL' => 'bloquea las conexiones del sitio a internet (wordpress.org, GitHub)' ) as $c => $why ) {
+			if ( defined( $c ) && constant( $c ) ) {
+				self::add( $s, 'alta', "$c está activo en wp-config.php", "Esta constante $why.", "Quita la línea define('$c', true); de wp-config.php o ponla en false." );
+			}
+		}
+
+		$t = get_site_transient( 'update_plugins' );
+		if ( ! $t || empty( $t->last_checked ) ) {
+			self::add( $s, 'media', 'WordPress no tiene registro de haber buscado actualizaciones de plugins', '', 'Ve a Escritorio → Actualizaciones → Comprobar de nuevo.' );
+		} else {
+			$ago = time() - (int) $t->last_checked;
+			$txt = 'Última búsqueda de actualizaciones de plugins: hace ' . human_time_diff( (int) $t->last_checked );
+			$mine = plugin_basename( __FILE__ );
+			$seen = isset( $t->response[ $mine ] ) ? 'WordPress ya ve la versión ' . $t->response[ $mine ]->new_version . ' de WP Doctor.' : ( isset( $t->no_update[ $mine ] ) ? 'WP Doctor está al día según WordPress.' : 'WP Doctor no aparece en la lista de actualizaciones: la búsqueda no llega a GitHub o algo la filtra.' );
+			self::add( $s, $ago > 2 * DAY_IN_SECONDS ? 'media' : 'info', $txt, $seen . ( isset( $t->response ) ? "\nPlugins con actualización según WordPress: " . count( (array) $t->response ) : '' ) );
+		}
+
+		// ¿Puede el servidor consultar wordpress.org y GitHub?
+		$org = wp_remote_get( 'https://api.wordpress.org/plugins/info/1.2/?action=plugin_information&request[slug]=elementor&request[fields][sections]=0', array( 'timeout' => 10 ) );
+		if ( is_wp_error( $org ) || 200 !== (int) wp_remote_retrieve_response_code( $org ) ) {
+			self::add( $s, 'alta', 'El servidor no puede consultar wordpress.org', is_wp_error( $org ) ? $org->get_error_message() : 'Código ' . wp_remote_retrieve_response_code( $org ), 'Sin esa conexión WordPress no ve actualizaciones de ningún plugin. Revisa el firewall del servidor (RunCloud/ufw) o plugins que bloqueen peticiones externas.' );
+		} else {
+			$info = json_decode( wp_remote_retrieve_body( $org ), true );
+			if ( ! empty( $info['version'] ) && defined( 'ELEMENTOR_VERSION' ) && version_compare( $info['version'], ELEMENTOR_VERSION, '>' ) ) {
+				$known = ( $t && isset( $t->response['elementor/elementor.php'] ) );
+				self::add( $s, $known ? 'info' : 'alta', 'wordpress.org tiene Elementor ' . $info['version'] . ( $known ? '' : ', pero WordPress no lo muestra como actualización' ), $known ? '' : 'La conexión funciona, así que algo está ocultando las actualizaciones (mira abajo qué plugins las filtran).', $known ? '' : 'Desactiva el plugin que filtra las actualizaciones, o actualiza Elementor subiendo el zip de wordpress.org.' );
+			}
+		}
+		$rel = self::gh_release();
+		if ( $rel ) {
+			self::add( $s, 'ok', 'GitHub responde: última versión de WP Doctor ' . $rel['version'] . ' (instalada ' . self::version() . ')' );
+		} else {
+			self::add( $s, 'alta', 'El servidor no puede consultar GitHub', self::$gh_error, 'Revisa el firewall del servidor o plugins que bloqueen peticiones externas.' );
+		}
+
+		// Plugins que se meten en el proceso de actualizaciones o en las peticiones externas.
+		global $wp_filter;
+		$hooks  = array( 'pre_site_transient_update_plugins', 'site_transient_update_plugins', 'pre_set_site_transient_update_plugins', 'pre_http_request', 'http_request_args', 'auto_update_plugin' );
+		$owners = array();
+		foreach ( $hooks as $h ) {
+			if ( empty( $wp_filter[ $h ] ) || ! is_object( $wp_filter[ $h ] ) ) {
+				continue;
+			}
+			foreach ( $wp_filter[ $h ]->callbacks as $cbs ) {
+				foreach ( $cbs as $cb ) {
+					$o = self::callback_owner( $cb['function'] );
+					if ( $o && 'plugins/' . self::SLUG !== $o ) {
+						$owners[ $o ][ $h ] = true;
+					}
+				}
+			}
+		}
+		if ( $owners ) {
+			$list = array();
+			foreach ( $owners as $o => $hs ) {
+				$list[] = '• ' . $o . ': ' . implode( ', ', array_keys( $hs ) );
+			}
+			self::add( $s, 'info', count( $owners ) . ' plugins intervienen en las actualizaciones o en las conexiones externas', implode( "\n", $list ), 'Es normal en plugins de pago (revisan su licencia). Si las actualizaciones no aparecen, el culpable suele estar en esta lista, sobre todo los que usan pre_http_request o site_transient_update_plugins. Desactívalos uno por uno y pulsa "Comprobar de nuevo".' );
 		}
 	}
 
@@ -863,6 +960,7 @@ JS;
 		self::safe( array( __CLASS__, 'check_server' ) );
 		self::safe( array( __CLASS__, 'check_wordpress' ) );
 		self::safe( array( __CLASS__, 'check_elementor' ) );
+		self::safe( array( __CLASS__, 'check_updates' ) );
 		self::safe( array( __CLASS__, 'check_plugins' ) );
 		self::safe( array( __CLASS__, 'check_database' ) );
 		self::safe( array( __CLASS__, 'check_media' ) );
